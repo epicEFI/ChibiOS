@@ -246,25 +246,39 @@ static bool mmc_write(void *instance, uint32_t startblk,
   spiAcquireBus(mmcp->config->spip);
 #endif
 
-  do {
-    if (mmcStartSequentialWrite(mmcp, startblk)) {
-      break;
-    }
+  /* A single write can be rejected by the data-response token check (seen as an
+     occasional mis-read token on epicECUv1, ~0.2%). The write is idempotent, so
+     retry the whole transfer before failing the filesystem. */
+  for (unsigned attempt = 0U; attempt <= MMC_WRITE_RETRIES; attempt++) {
+    const uint8_t *buf = buffer;
+    uint32_t left = n;
 
-    while (n > 0U) {
-      if (mmcSequentialWrite(mmcp, buffer)) {
+    err = HAL_FAILED;
+
+    do {
+      if (mmcStartSequentialWrite(mmcp, startblk)) {
         break;
       }
-      buffer += MMCSD_BLOCK_SIZE;
-      n--;
-    }
 
-    if (mmcStopSequentialWrite(mmcp)) {
+      while (left > 0U) {
+        if (mmcSequentialWrite(mmcp, buf)) {
+          break;
+        }
+        buf += MMCSD_BLOCK_SIZE;
+        left--;
+      }
+
+      if (mmcStopSequentialWrite(mmcp)) {
+        break;
+      }
+
+      err = HAL_SUCCESS;
+    } while (false);
+
+    if (err == HAL_SUCCESS) {
       break;
     }
-
-    err = HAL_SUCCESS;
-  } while (false);
+  }
 
 #if MMC_USE_MUTUAL_EXCLUSION == TRUE
   spiReleaseBus(mmcp->config->spip);
@@ -1019,7 +1033,7 @@ bool mmcStartSequentialWrite(MMCDriver *mmcp, uint32_t startblk) {
 
   if ((mmc_recvr1(mmcp, &r1) != HAL_SUCCESS) ||
       (r1 != 0x00U)) {
-    goto failed;
+      goto failed;
   }
 
   return HAL_SUCCESS;
