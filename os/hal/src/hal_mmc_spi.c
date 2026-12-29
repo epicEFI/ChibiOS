@@ -916,7 +916,7 @@ bool mmcSequentialRead(MMCDriver *mmcp, uint8_t *buffer) {
     return HAL_FAILED;
   }
 
-  for (i = 0; i < MMC_WAIT_DATA; i++) {
+  for (i = 0; i < MMC_DATA_TOKEN_WAIT; i++) {
     spiReceiveSmall(mmcp->config->spip, 1, mmcp->buffer);
     if (mmcp->buffer[0] == 0xFEU) {
       #ifdef STM32H7XX

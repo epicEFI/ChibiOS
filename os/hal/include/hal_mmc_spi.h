@@ -47,6 +47,16 @@
 #if !defined(MMC_WAIT_DATA) || defined(__DOXYGEN__)
 #define MMC_WAIT_DATA                   10000U
 #endif
+/* Bytes to poll for the data token (0xFE) after a read command has been
+ * accepted, at the data clock. This is a TIME window, not a retry count: one
+ * polled byte is a single SPI frame (at 12 MHz ~0.7 us), while a card's read
+ * access latency after CMD17/18 is typically hundreds of microseconds. Keep
+ * it separate from MMC_WAIT_DATA so a board that shrinks the connect/CxD
+ * probe ladder for fast card-less failures does not shrink the data wait too
+ * (epicECUv1: 100 bytes at 12 MHz = ~67 us, shorter than most cards answer). */
+#if !defined(MMC_DATA_TOKEN_WAIT) || defined(__DOXYGEN__)
+#define MMC_DATA_TOKEN_WAIT             10000U
+#endif
 
 /**
  * @brief   Size of the buffer to be supplied to the driver.
