@@ -93,6 +93,12 @@
 #define MMC_WRITE_TIMEOUT_MS            MMC_IDLE_TIMEOUT_MS
 #endif
 
+/* Number of retries of a failed block write (data-response token rejected or
+ * mis-read). The write is repeated from the first block, which is idempotent. */
+#if !defined(MMC_WRITE_RETRIES) || defined(__DOXYGEN__)
+#define MMC_WRITE_RETRIES               3
+#endif
+
 /**
  * @brief   Mutual exclusion on the SPI bus.
  */
