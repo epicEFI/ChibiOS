@@ -326,7 +326,7 @@ static uint8_t mmc_crc7(uint8_t crc, const uint8_t *buffer, size_t len) {
  *
  * @notapi
  */
-static bool mmc_wait_idle(MMCDriver *mmcp) {
+static bool mmc_wait_idle_ms(MMCDriver *mmcp, unsigned timeoutMs) {
   unsigned i;
 
   for (i = 0U; i < 16U; i++) {
@@ -346,9 +346,13 @@ static bool mmc_wait_idle(MMCDriver *mmcp) {
 
     /* Trying to be nice with the other threads.*/
     osalThreadSleepMilliseconds(1);
-  } while (++i < MMC_IDLE_TIMEOUT_MS);
+  } while (++i < timeoutMs);
 
   return HAL_FAILED;
+}
+
+static bool mmc_wait_idle(MMCDriver *mmcp) {
+  return mmc_wait_idle_ms(mmcp, MMC_IDLE_TIMEOUT_MS);
 }
 
 /**
@@ -792,7 +796,7 @@ bool mmcDisconnect(MMCDriver *mmcp) {
   spiStart(mmcp->config->spip, mmcp->config->hscfg);
   spiSelect(mmcp->config->spip);
 
-  result = mmc_wait_idle(mmcp);
+  result = mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS);
 
   spiUnselect(mmcp->config->spip);
   spiStop(mmcp->config->spip);
@@ -1062,7 +1066,12 @@ bool mmcSequentialWrite(MMCDriver *mmcp, const uint8_t *buffer) {
   spiIgnoreSmall(mmcp->config->spip, 2);                 /* CRC ignored.     */
   spiReceiveSmall(mmcp->config->spip, 1, mmcp->buffer);
   if ((mmcp->buffer[0] & 0x1FU) == 0x05U) {
-    return mmc_wait_idle(mmcp);
+    if (mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS) == HAL_SUCCESS) {
+      return HAL_SUCCESS;
+    }
+    /* Busy timeout: fall through to the error cleanup. Returning HAL_FAILED with
+       the state still BLK_WRITING lets mmcStopSequentialWrite() finish "successfully"
+       and mmc_write() report HAL_SUCCESS for a write that never completed. */
   }
 
   /* Error.*/
@@ -1128,7 +1137,7 @@ bool mmcSync(MMCDriver *mmcp) {
   spiStart(mmcp->config->spip, mmcp->config->hscfg);
   spiSelect(mmcp->config->spip);
 
-  result = mmc_wait_idle(mmcp);
+  result = mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS);
 
   spiUnselect(mmcp->config->spip);
 

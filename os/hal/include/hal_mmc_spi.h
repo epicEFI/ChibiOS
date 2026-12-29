@@ -82,6 +82,18 @@
 #endif
 
 /**
+ * @brief   Timeout waiting for the card's busy line to release after a block write.
+ * @note    Time is in milliseconds. The SD spec allows up to 250 ms of programming
+ *          busy per write, and cards doing internal garbage collection pause for
+ *          seconds. Kept separate from MMC_IDLE_TIMEOUT_MS because boards also use
+ *          that one as the fast-fail probe timeout (a card-less bus polls busy for
+ *          the whole timeout, multiplied by the connect ladder).
+ */
+#if !defined(MMC_WRITE_TIMEOUT_MS) || defined(__DOXYGEN__)
+#define MMC_WRITE_TIMEOUT_MS            MMC_IDLE_TIMEOUT_MS
+#endif
+
+/**
  * @brief   Mutual exclusion on the SPI bus.
  */
 #if !defined(MMC_USE_MUTUAL_EXCLUSION) || defined(__DOXYGEN__)
