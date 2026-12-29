@@ -89,6 +89,10 @@ void spiIgnoreSmall(SPIDriver* spip, size_t n) {
 /* Driver local variables and types.                                         */
 /*===========================================================================*/
 
+volatile uint8_t sdDebugWriteStage;
+volatile uint8_t sdDebugWriteR1;
+volatile uint8_t sdDebugWriteTok;
+
 /* Forward declarations required by mmc_vmt.*/
 static bool mmc_is_card_inserted(void *instance);
 static bool mmc_is_write_protected(void *instance);
@@ -210,25 +214,40 @@ static bool mmc_read(void *instance, uint32_t startblk,
   spiAcquireBus(mmcp->config->spip);
 #endif
 
-  do {
-    if (mmcStartSequentialRead(mmcp, startblk)) {
-      break;
-    }
+  /* Same transient rejection as a write (see mmc_write): a read is
+     idempotent, so retry the whole transfer before failing the caller. */
+  for (unsigned attempt = 0U; attempt <= MMC_WRITE_RETRIES; attempt++) {
+    uint8_t *buf = buffer;
+    uint32_t left = n;
 
-    while (n > 0U) {
-      if (mmcSequentialRead(mmcp, buffer)) {
+    err = HAL_FAILED;
+
+    do {
+      if (mmcStartSequentialRead(mmcp, startblk)) {
         break;
       }
-      buffer += MMCSD_BLOCK_SIZE;
-      n--;
-    }
 
-    if (mmcStopSequentialRead(mmcp)) {
+      while (left > 0U) {
+        if (mmcSequentialRead(mmcp, buf)) {
+          break;
+        }
+        buf += MMCSD_BLOCK_SIZE;
+        left--;
+      }
+
+      if (mmcStopSequentialRead(mmcp)) {
+        break;
+      }
+
+      err = HAL_SUCCESS;
+    } while (false);
+
+    if (err == HAL_SUCCESS) {
       break;
     }
 
-    err = HAL_SUCCESS;
-  } while (false);
+    osalThreadSleepMilliseconds(5);
+  }
 
 #if MMC_USE_MUTUAL_EXCLUSION == TRUE
   spiReleaseBus(mmcp->config->spip);
@@ -257,11 +276,13 @@ static bool mmc_write(void *instance, uint32_t startblk,
 
     do {
       if (mmcStartSequentialWrite(mmcp, startblk)) {
+        sdDebugWriteStage = 1;
         break;
       }
 
       while (left > 0U) {
         if (mmcSequentialWrite(mmcp, buf)) {
+          sdDebugWriteStage = 2;
           break;
         }
         buf += MMCSD_BLOCK_SIZE;
@@ -269,15 +290,27 @@ static bool mmc_write(void *instance, uint32_t startblk,
       }
 
       if (mmcStopSequentialWrite(mmcp)) {
+        sdDebugWriteStage = 3;
         break;
       }
 
+      sdDebugWriteStage = 0;
       err = HAL_SUCCESS;
     } while (false);
 
     if (err == HAL_SUCCESS) {
       break;
     }
+
+    /* The failed attempt may have left the card refusing a re-sent CMD25;
+       run the connect ladder to put it back in SPI transfer mode before the
+       next attempt. mmcConnect() leaves BLK_ACTIVE (and stops the SPI) when
+       the ladder fails, so force BLK_READY for the next attempt. */
+    if (attempt < MMC_WRITE_RETRIES) {
+      (void) mmcConnect(mmcp);
+      mmcp->state = BLK_READY;
+    }
+    osalThreadSleepMilliseconds(5);
   }
 
 #if MMC_USE_MUTUAL_EXCLUSION == TRUE
@@ -340,6 +373,16 @@ static uint8_t mmc_crc7(uint8_t crc, const uint8_t *buffer, size_t len) {
  *
  * @notapi
  */
+static void mmcSpiEnsureStarted(MMCDriver *mmcp) {
+  SPIDriver *spip = mmcp->config->spip;
+  /* Reconfiguring a running peripheral clears SPE (spi_lld_configure) while
+     the card is already selected; that can edge SCK and corrupt the
+     transaction. Only start it when the driver is not already running. */
+  if (spip->state != SPI_READY) {
+    spiStart(spip, mmcp->config->hscfg);
+  }
+}
+
 static bool mmc_wait_idle_ms(MMCDriver *mmcp, unsigned timeoutMs) {
   unsigned i;
 
@@ -842,9 +885,7 @@ bool mmcStartSequentialRead(MMCDriver *mmcp, uint32_t startblk) {
   /* Read operation in progress.*/
   mmcp->state = BLK_READING;
 
-  /* (Re)starting the SPI in case it has been reprogrammed externally, it can
-     happen if the SPI bus is shared among multiple peripherals.*/
-  spiStart(mmcp->config->spip, mmcp->config->hscfg);
+  mmcSpiEnsureStarted(mmcp);
   spiSelect(mmcp->config->spip);
 
   if (mmcp->block_addresses) {
@@ -952,6 +993,17 @@ bool mmcSequentialRead(MMCDriver *mmcp, uint8_t *buffer) {
   }
 
   /* Timeout.*/
+  {
+    /* The card is mid multi-block read and keeps sending blocks until told
+       to stop. Leaving without CMD12 leaves it in data-send mode, so every
+       following CMD18/CMD25 is rejected (a sticky failure). */
+    uint8_t r1;
+    static const uint8_t stopcmd[] = {
+      (uint8_t)(0x40U | MMCSD_CMD_STOP_TRANSMISSION), 0, 0, 0, 0, 1, 0xFF
+    };
+    spiSendSmall(mmcp->config->spip, sizeof(stopcmd), stopcmd);
+    (void) mmc_recvr1(mmcp, &r1);
+  }
   spiUnselect(mmcp->config->spip);
 
   mmcp->state = BLK_READY;
@@ -1011,15 +1063,25 @@ bool mmcStopSequentialRead(MMCDriver *mmcp) {
 bool mmcStartSequentialWrite(MMCDriver *mmcp, uint32_t startblk) {
   uint8_t r1;
   bool result;
+  bool reinitTried = false;
 
   osalDbgCheck(mmcp != NULL);
   osalDbgAssert(mmcp->state == BLK_READY, "invalid state");
 
+again:
   /* Write operation in progress.*/
   mmcp->state = BLK_WRITING;
 
-  spiStart(mmcp->config->spip, mmcp->config->hscfg);
+  mmcSpiEnsureStarted(mmcp);
   spiSelect(mmcp->config->spip);
+  /* The card may still be programming the previous block; its busy time is the
+     write timeout (up to 250 ms, longer for internal GC), while mmc_send_hdr's
+     own idle wait uses the short probe timeout (MMC_IDLE_TIMEOUT_MS). Wait with
+     the write timeout before issuing CMD25, or the command is rejected while the
+     card is still busy. */
+  if (mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS) == HAL_FAILED) {
+    goto failed;
+  }
   if (mmcp->block_addresses) {
     result = mmc_send_hdr(mmcp, MMCSD_CMD_WRITE_MULTIPLE_BLOCK, startblk);
   }
@@ -1031,9 +1093,28 @@ bool mmcStartSequentialWrite(MMCDriver *mmcp, uint32_t startblk) {
     goto failed;
   }
 
-  if ((mmc_recvr1(mmcp, &r1) != HAL_SUCCESS) ||
-      (r1 != 0x00U)) {
-      goto failed;
+  if (mmc_recvr1(mmcp, &r1) != HAL_SUCCESS) {
+    goto failed;
+  }
+  if (r1 != 0x00U) {
+    sdDebugWriteR1 = r1;
+    /* R1 bit 0 = In Idle State: the card has gone back to SPI idle (it
+       re-initialised after a supply dip during write bursts). CMD25 is
+       illegal in idle state, so re-run the connect ladder once and retry
+       the command instead of rejecting the write. */
+    if ((r1 & 0x01U) != 0U && !reinitTried) {
+      reinitTried = true;
+      spiUnselect(mmcp->config->spip);
+      mmcp->state = BLK_READY;
+      if (mmcConnect(mmcp) == HAL_SUCCESS) {
+        goto again;
+      }
+      /* mmcConnect() failed: it stopped the SPI and left state BLK_ACTIVE.
+         Do not spiUnselect() on a stopped SPI (assert / null config). */
+      mmcp->state = BLK_READY;
+      return HAL_FAILED;
+    }
+    goto failed;
   }
 
   return HAL_SUCCESS;
@@ -1045,6 +1126,7 @@ failed:
 
   return HAL_FAILED;
 }
+
 
 /**
  * @brief   Writes a block within a sequential write operation.
@@ -1079,6 +1161,7 @@ bool mmcSequentialWrite(MMCDriver *mmcp, const uint8_t *buffer) {
   spiSend(mmcp->config->spip, MMCSD_BLOCK_SIZE, buffer); /* Data.            */
   spiIgnoreSmall(mmcp->config->spip, 2);                 /* CRC ignored.     */
   spiReceiveSmall(mmcp->config->spip, 1, mmcp->buffer);
+  sdDebugWriteTok = mmcp->buffer[0];
   if ((mmcp->buffer[0] & 0x1FU) == 0x05U) {
     if (mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS) == HAL_SUCCESS) {
       return HAL_SUCCESS;
@@ -1089,6 +1172,19 @@ bool mmcSequentialWrite(MMCDriver *mmcp, const uint8_t *buffer) {
   }
 
   /* Error.*/
+  {
+    /* End the open multi-block write so the card can accept a new CMD25 on a
+       retry: the stop token, same as the graceful path. Without it a retry
+       starts while the card still waits for data blocks and its CMD25 (or the
+       next data token) is rejected - the retry then always fails. */
+    static const uint8_t stop[] = {0xFD, 0xFF};
+    /* Complete the block we may have left half-sent (the card swallows the
+       next command while it is still in data-receive), then send the stop
+       token and wait for the card to finish before releasing CS. */
+    spiIgnoreSmall(mmcp->config->spip, MMCSD_BLOCK_SIZE + 2);
+    spiSendSmall(mmcp->config->spip, sizeof(stop), stop);
+    (void) mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS);
+  }
   spiUnselect(mmcp->config->spip);
 
   mmcp->state = BLK_READY;
@@ -1148,7 +1244,7 @@ bool mmcSync(MMCDriver *mmcp) {
   /* Synchronization operation in progress.*/
   mmcp->state = BLK_SYNCING;
 
-  spiStart(mmcp->config->spip, mmcp->config->hscfg);
+  mmcSpiEnsureStarted(mmcp);
   spiSelect(mmcp->config->spip);
 
   result = mmc_wait_idle_ms(mmcp, MMC_WRITE_TIMEOUT_MS);
